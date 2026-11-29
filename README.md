@@ -25,7 +25,8 @@ Built on [Hammerspoon](https://www.hammerspoon.org/). Free and open source.
 
 * **Layout profiles per display setup**: Each monitor configuration gets its own saved layouts. Multiple named profiles per setup (e.g. "Coding", "Meeting").
 * **Auto-restore on dock, undock, and wake**: When your display configuration changes, SnapBack restores the matching layout — automatically, after a prompt, or never (your choice, in the menubar).
-* **Smart window matching**: Finds your windows even when titles change (Chrome tabs, editors), falling back from exact ID → title → fuzzy → same-app matching.
+* **Smart window matching**: Finds your windows even when titles change (Chrome tabs, editors), falling back from exact ID → tab evidence → title → fuzzy → same-app matching.
+* **Multiple Chrome profiles kept apart**: Chrome runs every profile in one process, so its windows share an application name and often a title. SnapBack saves the profile Chrome puts in the window title and refuses to hand a frame to a window from another profile.
 * **Snapping included**: Halves, thirds, two-thirds, quarters, center, maximize — with hotkeys and a menubar menu. Press Left/Right twice to throw a window to the previous/next screen. Zero animation delay.
 * **Automation-friendly**: Trigger everything from a Stream Deck, Shortcuts, or scripts via `hammerspoon://` URLs.
 * **Spaces support (best-effort)**: Attempts to remember which Space a window belongs to. macOS APIs for Spaces are private and can be unreliable on recent macOS versions.
@@ -84,6 +85,25 @@ Default base modifiers: **⌃⌥⌘** (Ctrl + Alt + Cmd) — customizable via **
 | **Center** | `C` | Center window at 70% size |
 | **Maximize** | `⏎` | Full screen frame |
 
+## Multiple Chrome profiles
+
+Chrome runs every profile inside one process: every window reports the same application name, and the title is only the active tab's title — which two profiles routinely share ("New Tab", "Gmail"). App plus title therefore can't say which window is which, and a restore would swap their frames.
+
+SnapBack saves an **identity** with each window and treats it as a constraint on matching: a window known to belong to a different profile is never eligible for that saved frame, no matter how well its title scores, and a saved window that knows its profile prefers the windows that share it. Two sources of identity, in order:
+
+* **Chrome's profile suffix.** With more than one profile in use, Chrome appends the profile to the window title (`Inbox - Google Chrome — Work`). SnapBack reads that suffix as the profile key and strips it from the stored title. Nothing to configure.
+* **Tab fingerprints.** Each Chromium window's tab titles are read from the accessibility tree — the tab strip only, never page content — so windows can be paired by what they have open (at least two tabs on the smaller side, 50% containment). Tabs come and go between saving and restoring, so this is evidence rather than a key: it is a matching tier of its own, consulted before title matching, and unreadable windows fall back to the normal cascade. Turn it off under **SB → Match Chrome Profiles by Tabs**.
+
+For apps whose windows need a different key (iTerm sessions, Finder windows), supply one:
+
+```lua
+spoon.SnapBack.identityHook = function(win, app)
+    -- return a string that is stable for this window across restores, or nil
+end
+```
+
+Whatever the hook returns replaces the built-in key, and is matched within the same app.
+
 ## Automation / Stream Deck
 
 | Action | URL |
@@ -112,6 +132,7 @@ Requires [Hammerspoon](https://www.hammerspoon.org/) (free) and Accessibility pe
 ## Known limitations
 
 * **Spaces**: Moving windows between Spaces relies on private macOS APIs and may fail silently on some macOS versions; windows on non-visible Spaces may not be capturable.
+* **Chromium profiles**: the profile key comes from the suffix Chrome puts in the window title when more than one profile is in use. If your Chrome build doesn't add it, SnapBack falls back to tab fingerprints, which can't separate two profiles with near-identical tab sets (or single-tab windows) — set `spoon.SnapBack.identityHook` if you need a hard key.
 * **Display identity**: Profiles are currently keyed by display IDs that can occasionally change across reboots; migration to stable UUIDs is planned.
 
 ## Alternatives

@@ -50,6 +50,8 @@ local geometry = dofile(spoonPath .. "geometry.lua")
 local matcher = dofile(spoonPath .. "matcher.lua")
 local actions = dofile(spoonPath .. "actions.lua")
 local minimap = dofile(spoonPath .. "minimap.lua")
+local identity = dofile(spoonPath .. "identity.lua")
+local browser = dofile(spoonPath .. "browser.lua")
 
 -- Profile Store: profiles, layouts, and settings behind one interface.
 -- Hammerspoon supplies the storage adapters; tests supply in-memory ones.
@@ -157,6 +159,81 @@ function obj.getSpaceID(screenUUID, index)
     return nil
 end
 
+-- ============ Window Identity ============
+-- Chrome runs every profile inside one process: all of its windows report the
+-- same application name, and the title is only the active tab's title. So a
+-- saved layout can't tell the work window from the personal one by app+title,
+-- and a restore swaps their frames. Three pieces of evidence fix that, all
+-- optional and all best-effort:
+--  * the profile Chrome puts in the window title ("Inbox - Google Chrome —
+--    Work") — the hard key, and the one that needs no extra permission
+--  * obj.identityHook — a user function returning a stable key per window
+--    (a Chrome profile name, an iTerm session id, ...), for apps Chrome's
+--    convention doesn't cover
+--  * tab fingerprints — the window's open tab titles, read from the
+--    accessibility tree; two profiles rarely share a tab set
+
+-- Override from ~/.hammerspoon/init.lua:
+--   spoon.SnapBack.identityHook = function(win, app) return ... end
+obj.identityHook = nil
+
+--- Bundle ID of a window's application, or nil. One pcall for the whole
+--- identity feature: a broken app object shouldn't cost a capture.
+function obj.windowBundleID(app)
+    if not app then return nil end
+    local ok, bundleID = pcall(function() return app:bundleID() end)
+    if ok then return bundleID end
+    return nil
+end
+
+--- Everything the matcher needs about one live window: the title to compare,
+--- the Chromium profile if the title carries one, and the identity evidence.
+--- The bundle ID is looked up once and reused for both the profile parse and
+--- the tab reader.
+---@param win hs.window
+---@param app hs.application|nil
+---@param wantTabs boolean|nil false skips the accessibility walk
+---@return string title, table evidence
+function obj.windowFacts(win, app, wantTabs)
+    local bundleID = obj.windowBundleID(app)
+    local title = win:title()
+    local profile = nil
+
+    -- Chrome appends the profile to the window title when more than one
+    -- profile is in use: "Inbox - Google Chrome - Work". The suffix names the
+    -- window; what precedes it is the title the user recognises.
+    if identity.isChromium(bundleID) then
+        local parts = identity.chromiumTitleParts(title, app and app:name() or nil)
+        if parts then
+            title, profile = parts.tab, parts.profile
+        end
+    end
+
+    local evidence = {}
+
+    if type(obj.identityHook) == "function" then
+        local ok, key = pcall(obj.identityHook, win, app)
+        if not ok then
+            obj.logger.w("identityHook failed: " .. tostring(key))
+        elseif type(key) == "string" and key ~= "" then
+            evidence.identity = key
+        end
+    end
+
+    -- Chrome's own profile suffix, unless the hook claimed the window first
+    if not evidence.identity and profile then
+        evidence.identity = "chrome-profile:" .. profile
+    end
+
+    if wantTabs ~= false and obj.store:chromiumTabs() and identity.isChromium(bundleID) then
+        local titles = browser.tabTitles(win, { bundleID = bundleID })
+        local tabs = titles and identity.fingerprint(titles)
+        if tabs then evidence.tabs = tabs end
+    end
+
+    return title, evidence
+end
+
 -- Capture current window layout
 function obj.captureLayout(profileName)
     -- Use default filter but allow all spaces
@@ -194,6 +271,12 @@ function obj.captureLayout(profileName)
             }
             
             if winData.isStandard then
+                -- Only standard windows are saved, so only they pay for the
+                -- identity work (the tab reader is an IPC round trip)
+                local title, evidence = obj.windowFacts(win, app, true)
+                winData.title = title
+                winData.identity = evidence.identity
+                winData.tabs = evidence.tabs
                 table.insert(layout, winData)
             end
         end
@@ -253,15 +336,35 @@ function obj.restoreLayout()
     
     local windows = layoutData.windows
 
+    -- Reading tabs costs an IPC round trip per window, and layouts saved before
+    -- this feature carry none: only ask when the profile has tab evidence
+    local wantTabs = false
+    for _, savedWin in ipairs(windows) do
+        if savedWin.tabs then wantTabs = true break end
+    end
+
     -- Snapshot live windows into plain records for the matcher; the live
-    -- window rides along on the record for the move step below
+    -- window rides along on the record for the move step below. Identity
+    -- evidence is gathered the same way as at capture time, so both sides of
+    -- the comparison speak the same language.
     local candidates = {}
     for _, win in ipairs(hs.window.filter.new():setDefaultFilter({}):getWindows()) do
         local app = win:application()
+        local title, identityKey, tabs = win:title(), nil, nil
+        -- Same rule as capture: non-standard windows are never saved, so they
+        -- can't match anything, and asking about them would only trip the
+        -- tab reader's cooldown
+        if win:isStandard() then
+            local evidence
+            title, evidence = obj.windowFacts(win, app, wantTabs)
+            identityKey, tabs = evidence.identity, evidence.tabs
+        end
         table.insert(candidates, {
             id = win:id(),
             app = app and app:name() or nil,
-            title = win:title(),
+            title = title,
+            identity = identityKey,
+            tabs = tabs,
             win = win
         })
     end
@@ -274,7 +377,7 @@ function obj.restoreLayout()
     end
 
     local matches, unmatched = matcher.assign(windows, candidates)
-    local matchStats = {ID=0, Exact=0, Fuzzy=0, Slot=0}
+    local matchStats = {ID=0, Tabs=0, Exact=0, Fuzzy=0, Slot=0}
     local spaceFailures = 0
 
     for _, m in ipairs(matches) do
@@ -312,6 +415,19 @@ function obj.restoreLayout()
     end
 
     local msg = string.format("Restored '%s' (%d wins)", activeName, #matches)
+    -- Profile-matched windows are the ones that would otherwise have been
+    -- guessed at by title — worth showing, since that's the whole point
+    local byProfile = 0
+    for _, m in ipairs(matches) do
+        local sameIdentity = m.saved.identity ~= nil
+            and m.saved.identity == m.candidate.identity
+        if sameIdentity or m.matchType == "Tabs" then
+            byProfile = byProfile + 1
+        end
+    end
+    if byProfile > 0 then
+        msg = msg .. string.format("\n(Profile-matched: %d)", byProfile)
+    end
     -- Add detail if matches were imprecise
     if matchStats.Fuzzy > 0 or matchStats.Slot > 0 then
         msg = msg .. string.format("\n(Fuzzy: %d, Slot: %d)", matchStats.Fuzzy, matchStats.Slot)
@@ -497,6 +613,20 @@ function obj.buildMenu()
         }
     })
     
+    -- Chromium windows share one app name, so tab evidence is what tells one
+    -- profile's window from another's. On by default; off for anyone who'd
+    -- rather not have SnapBack reading tab titles.
+    table.insert(menuTable, {
+        title = "Match Chrome Profiles by Tabs",
+        checked = obj.store:chromiumTabs(),
+        fn = function()
+            local enabled = not obj.store:chromiumTabs()
+            obj.store:setSetting("chromiumTabs", enabled)
+            -- Turning it back on deserves a fresh chance, not a stale cooldown
+            if enabled then browser.reset() end
+            hs.alert.show("Chrome tab matching: " .. (enabled and "ON" or "OFF"))
+        end
+    })
     table.insert(menuTable, { title = "⌨  Hotkeys Cheat Sheet", fn = obj.showHotkeys })
     table.insert(menuTable, { title = "⚙  Set Base Modifiers...", fn = obj.configureModifiers })
     table.insert(menuTable, { title = "Open Data Folder...", fn = obj.openStorageFolder })
@@ -579,6 +709,7 @@ end
 -- Init
 function obj.start()
     obj.ensureStorageExists()
+    browser.reset() -- a reload is a fresh start for the tab reader's cooldown
 
     -- Performance: Disable window animations for instant snapping
     hs.window.animationDuration = 0
