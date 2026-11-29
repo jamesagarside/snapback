@@ -4,6 +4,42 @@ All notable changes to SnapBack are documented here. Every release must have
 an entry — the release workflow refuses to ship a tag that has no section in
 this file or whose version doesn't match `obj.version` in the Spoon.
 
+## Unreleased
+
+### Added
+- **Chrome profiles are told apart on restore**: with more than one profile in
+  use, Chrome appends the profile to the window title (`Inbox - Google Chrome —
+  Work`); SnapBack stores that suffix as the window's identity and strips it
+  from the title it saves. The separator is matched as a range — typographic
+  dash or plain `-`, whichever the build uses — and the browser name against
+  known names, so `Chrome` vs `Google Chrome` doesn't matter. A window belonging
+  to another profile is excluded from matching entirely, so a restore can't hand
+  the work window's frame to the personal window. Nothing to configure.
+- **Tab fingerprints as a second signal**: for Chromium windows without a
+  profile suffix, the tab titles are read from the accessibility tree — the tab
+  strip only, never page content — and compared by overlap: a matching tier of
+  its own, ahead of title matching. Toggle under `SB → Match Chrome Profiles by
+  Tabs` (on by default).
+- **`spoon.SnapBack.identityHook`**: return a stable key for any window whose
+  app needs one (iTerm sessions, Finder windows). It replaces the built-in key
+  and is matched within the same app.
+- New pure modules under test: `identity.lua` (profile parsing, hashing,
+  fingerprints, overlap scoring) and `browser.lua` (budgeted AX tab reader, per
+  app cooldown after repeated misses).
+- Restore alerts report how many windows were matched under a profile identity.
+
+### Changed
+- Identity is a constraint on every matching tier, not a tier of its own: a
+  recycled window ID or a lucky title can no longer cross profiles. A saved
+  window that knows its identity prefers candidates that share it, and windows
+  that can name themselves are assigned first, so an anonymous window can't take
+  the only window of a profile.
+- The tab reader is skipped on restore when the saved profile has no tab
+  evidence, and never walks into a window's web content.
+
+### Fixed
+- Restores no longer mix up Chrome windows that belong to different profiles.
+
 ## v0.6.0 — 2026-07-06
 
 ### Added

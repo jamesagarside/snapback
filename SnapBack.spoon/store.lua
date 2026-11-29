@@ -64,6 +64,15 @@ function Store:autoRestoreMode()
     return self:settings().autoRestoreMode or DEFAULT_AUTO_RESTORE
 end
 
+--- Should Chromium windows be told apart by their open tabs? On by default:
+--- without it, several Chrome profiles in one layout are matched by title and
+--- land in each other's frames.
+function Store:chromiumTabs()
+    local value = self:settings().chromiumTabs
+    if value == nil then return true end
+    return value
+end
+
 -- ============ Profiles ============
 -- On-disk shape (after migration):
 --   { [configId] = { active = name, layouts = { [name] = { windows, timestamp, display_count } } } }

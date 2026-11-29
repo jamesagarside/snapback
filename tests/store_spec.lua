@@ -44,6 +44,13 @@ return function(t, root)
         t.eq(store:baseModifiers(), {"cmd", "shift"})
     end)
 
+    t.test("chromium tab matching defaults to on, and can be turned off", function()
+        local store = fakeStore(nil, nil)
+        t.eq(store:chromiumTabs(), true, "default: on — Chrome profiles need it")
+        store:setSetting("chromiumTabs", false)
+        t.eq(store:chromiumTabs(), false, "explicit off is respected")
+    end)
+
     t.test("empty store: sane defaults through the interface", function()
         local store = fakeStore(nil, nil)
         t.eq(store:hasConfig("cfg"), false)
